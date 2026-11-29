@@ -30,6 +30,10 @@ updates:
       # deliberately, once every compiled dependency ships wheels for it.
       - dependency-name: "python"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # The update-types rule above did not stop PR #149 (3.14.8 -> 3.15.1), so
+      # also pin the range. Remove this when moving to 3.15 deliberately.
+      - dependency-name: "python"
+        versions: [">=3.15"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -69,6 +73,8 @@ updates:
     ignore:
       - dependency-name: "python"
         versions: ["*rc*", "*alpha*", "*beta*"]
+      - dependency-name: "python"
+        versions: [">=3.15"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -3,10 +3,14 @@ FROM python:3.14.8-slim
 ARG GIT_SHA=local
 ARG APP_VERSION=
 
+# FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN: fastmcp 4.2.5 holds a subscriptions/listen
+# stream open per client by default. This server never changes its tools
+# mid-session, so keep it off.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     FASTMCP_JSON_RESPONSE=true \
     FASTMCP_STATELESS_HTTP=true \
+    FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN=false \
     SDMX_BUILD_ID=${GIT_SHA} \
     SDMX_APP_VERSION=${APP_VERSION} \
     PATH="/app/.venv/bin:$PATH"
