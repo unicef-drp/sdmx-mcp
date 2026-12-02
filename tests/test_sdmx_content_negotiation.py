@@ -186,6 +186,25 @@ class TestDataRequestForm(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(used_url, _BARE)
         fetch.assert_awaited_once_with(_BARE, headers=_ACCEPT_NAME)
 
+    async def test_refusal_status_differs_by_nsi_version(self) -> None:
+        """ABS (NSI WS v10) refuses with 403, UAEStat (v8.19.7) with 422, same wording."""
+        for refusal_status in (400, 403, 406, 422):
+            server._data_request_form.clear()
+            (status, _, used_url, used_headers), fetch = await self._fetch(
+                [(refusal_status, _STAT_SUITE_REFUSAL), (200, _CSV)]
+            )
+            self.assertEqual(status, 200, refusal_status)
+            self.assertEqual(used_url, _BARE)
+            self.assertEqual(used_headers, _ACCEPT_NAME)
+            self.assertEqual(server._data_request_form["https://sdmx.example/rest"], "accept")
+
+    async def test_not_found_or_throttle_naming_a_parameter_is_not_a_refusal(self) -> None:
+        for response in ((404, "No data for parameter set"), (429, "Rate limit parameter exceeded")):
+            server._data_request_form.clear()
+            (status, _, _, _), fetch = await self._fetch([response])
+            self.assertEqual(status, response[0])
+            self.assertEqual(fetch.await_count, 1)
+
     async def test_406_naming_the_format_parameter_falls_back(self) -> None:
         refusal = "acceptable query values for parameter 'format ': structure, xml-structure-3.0.0"
         (status, _, _, used_headers), fetch = await self._fetch([(406, refusal), (200, _CSV)])
