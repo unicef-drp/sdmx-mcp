@@ -420,6 +420,69 @@ def _data_csv_accept(labels: str | None = None) -> str:
     return "application/vnd.sdmx.data+csv, text/csv;q=0.9"
 
 
+# How a registry wants CSV data asked for, learned per base URL.
+#
+# Fusion Registry takes ?format=csv&labels=... and keys its response cache on the
+# URL. With the same request moved into the Accept header it serves labels=id and
+# labels=name from one cached body per URL, so the columns a caller gets back
+# depend on which of the two was asked first (measured on sdmx.data.unicef.org,
+# 2 December 2026). .Stat Suite refuses those query parameters outright and needs
+# the Accept header. So the URL form is tried first and the Accept form is used
+# only once a registry has refused or ignored the parameters.
+_FORM_QUERY = "query"
+_FORM_ACCEPT = "accept"
+_data_request_form: dict[str, str] = {}
+_CSV_LABELS = {"id", "name", "both"}
+_PARAMETER_REFUSED = re.compile(r"\bparameter\b", re.IGNORECASE)
+
+
+def _data_csv_request(bare_url: str, labels: str | None, form: str | None) -> tuple[str, dict[str, str]]:
+    """The (url, headers) that ask for `bare_url` as CSV in the given form."""
+    if form == _FORM_ACCEPT:
+        return bare_url, {"Accept": _data_csv_accept(labels)}
+    params = "format=csv" + (f"&labels={quote(labels)}" if labels else "")
+    return f"{bare_url}{'&' if '?' in bare_url else '?'}{params}", {}
+
+
+def _csv_parameters_refused(status: int, text: str) -> bool:
+    """Whether a reply means the registry does not take ?format=csv&labels=...
+
+    A throttle or a plain 403 is not a refusal: only a 400/403/406 that names a
+    parameter is. An older NSI web service ignores the parameters instead and
+    answers 200 with its default XML, which is no more usable.
+    """
+    if status in (400, 403, 406):
+        return bool(_PARAMETER_REFUSED.search(text))
+    return status < 400 and text.lstrip()[:1] in {"<", "{"}
+
+
+async def _fetch_data_csv(bare_url: str, labels: str | None) -> tuple[int, str, str, dict[str, str]]:
+    """GET a data URL as CSV. Returns (status, text, url requested, headers sent).
+
+    `bare_url` carries no format or labels. The url returned is the one that
+    produced the reply, so provenance can cite something that reproduces it.
+    """
+    base = _sdmx_base()
+    known = _data_request_form.get(base)
+    url, headers = _data_csv_request(bare_url, labels, known)
+    status, text = await _get_text_with_status(url, headers=headers or None)
+    if known is not None:
+        return status, text, url, headers
+    if not _csv_parameters_refused(status, text):
+        if status < 400:
+            _data_request_form[base] = _FORM_QUERY
+        return status, text, url, headers
+
+    url, headers = _data_csv_request(bare_url, labels, _FORM_ACCEPT)
+    status, text = await _get_text_with_status(url, headers=headers)
+    # A labels value the Accept builder drops would make this retry pass on a
+    # registry that only objected to that value, so it proves nothing.
+    if status < 400 and (labels or "").strip().lower() in _CSV_LABELS | {""}:
+        logger.info("Registry %s refuses format/labels query parameters; using the Accept header.", base)
+        _data_request_form[base] = _FORM_ACCEPT
+    return status, text, url, headers
+
+
 def _client() -> httpx.AsyncClient:
     if _http_client is not None:
         return _http_client
@@ -3049,15 +3112,16 @@ async def _query_plan(
         params.append(f"endPeriod={quote(endPeriod)}")
     if effective_last_n is not None and not (startPeriod and endPeriod):
         params.append(f"lastNObservations={int(effective_last_n)}")
+    query_string = f"?{'&'.join(params)}" if params else ""
+    data_url = f"{_sdmx_base()}/data/{flow_path}/{quote(key, safe='+.')}{query_string}"
     headers: dict[str, str] = {}
     if effective_format.lower() == "csv":
-        headers["Accept"] = _data_csv_accept(effective_labels)
+        # The form this registry is known to take; an unknown one gets the URL form.
+        url, headers = _data_csv_request(data_url, effective_labels, _data_request_form.get(_sdmx_base()))
     else:
-        params.append(f"format={quote(effective_format)}")
+        url = f"{data_url}{'&' if params else '?'}format={quote(effective_format)}"
         if effective_labels:
-            params.append(f"labels={quote(effective_labels)}")
-    query_string = f"?{'&'.join(params)}" if params else ""
-    url = f"{_sdmx_base()}/data/{flow_path}/{quote(key, safe='+.')}{query_string}"
+            url += f"&labels={quote(effective_labels)}"
     return {
         "flowDetails": flow_details,
         "dimensionOrder": dimension_order,
@@ -3069,6 +3133,7 @@ async def _query_plan(
         "labels": effective_labels,
         "headers": headers,
         "resultShape": resultShape,
+        "dataURL": data_url,
         "queryURL": url,
         "startPeriod": startPeriod,
         "endPeriod": endPeriod,
@@ -3758,8 +3823,9 @@ async def _execute_query_data(
     effective_last_n = plan["lastNObservations"]
     applied_defaults = plan["appliedDefaults"]
 
-    request_headers = plan.get("headers") or None
-    status, text = await _get_text_with_status(url, headers=request_headers)
+    # url becomes the one that produced the reply, which differs from the planned
+    # one the first time a registry refuses the query parameters.
+    status, text, url, _ = await _fetch_data_csv(plan["dataURL"], effective_labels)
     if status >= 400:
         return _unresolved_response(
             flow_details=flow_details,
@@ -4019,13 +4085,18 @@ async def _indicators_held_for_area(flow_ref: str, ref_area: str) -> set[str] | 
         return None
     key = ".".join(area if dimension == geography_id else "" for dimension in order)
     url = f"{_sdmx_base()}/data/{_data_path_for(flow_ref)}/{quote(key, safe='.')}?detail=serieskeysonly"
-    status, text = await _get_text_with_status(url, headers={"Accept": _data_csv_accept("id")})
+    status, text, _, sent_headers = await _fetch_data_csv(url, "id")
     if status == 404 and _SDMX_NO_DATA.search(text):
         held: set[str] = set()
     elif status >= 400:
         return None
     else:
         rows = _csv_rows(text)
+        if not rows and sent_headers:
+            # .Stat Suite answers detail=serieskeysonly in CSV with the header
+            # alone, even for an area that has series (measured on ABS, 2 December
+            # 2026). That is "could not check", not "holds nothing".
+            return None
         if rows and DIM_INDICATOR not in rows[0]:
             return None
         held = {str(row[DIM_INDICATOR]) for row in rows if row.get(DIM_INDICATOR)}
@@ -5041,7 +5112,7 @@ async def _probe_indicator_units(flow_ref: str, indicators: list[str]) -> dict[s
 
     url = f"{_sdmx_base()}/data/{path}/{key}?lastNObservations=1"
     try:
-        status, text = await _get_text_with_status(url, headers={"Accept": _data_csv_accept("both")})
+        status, text, _, _ = await _fetch_data_csv(url, "both")
     except httpx.HTTPError as exc:
         logger.debug("Unit probe failed for %s: %s", flow_ref, exc)
         return {}
