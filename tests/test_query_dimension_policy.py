@@ -159,8 +159,12 @@ class QueryDimensionPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["labels"], "name")
         self.assertEqual(plan["lastNObservations"], 1)
         self.assertIn("lastNObservations=1", plan["queryURL"])
-        self.assertIn("format=csv", plan["queryURL"])
-        self.assertIn("labels=name", plan["queryURL"])
+        self.assertNotIn("format=", plan["queryURL"])
+        self.assertNotIn("labels=", plan["queryURL"])
+        self.assertEqual(
+            plan["headers"]["Accept"],
+            "application/vnd.sdmx.data+csv;labels=name, text/csv;q=0.9",
+        )
 
     def test_dimension_order_excludes_time_period_key_dimension(self) -> None:
         payload = _payload_with_subject_geo_and_time()
