@@ -447,11 +447,13 @@ def _data_csv_request(bare_url: str, labels: str | None, form: str | None) -> tu
 def _csv_parameters_refused(status: int, text: str) -> bool:
     """Whether a reply means the registry does not take ?format=csv&labels=...
 
-    A throttle or a plain 403 is not a refusal: only a 400/403/406 that names a
-    parameter is. An older NSI web service ignores the parameters instead and
-    answers 200 with its default XML, which is no more usable.
+    A client error that names a parameter is a refusal; the status itself varies
+    by NSI web service version (403 on ABS v10, 422 on UAEStat v8.19.7, 406 for
+    `format`). A throttle, a not-found or a plain 403 is not one. An older NSI
+    web service ignores the parameters instead and answers 200 with its default
+    XML, which is no more usable.
     """
-    if status in (400, 403, 406):
+    if 400 <= status < 500 and status not in (404, 429):
         return bool(_PARAMETER_REFUSED.search(text))
     return status < 400 and text.lstrip()[:1] in {"<", "{"}
 
