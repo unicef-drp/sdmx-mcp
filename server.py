@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional, TypedDict
+from typing import Any, NotRequired, Optional, TypedDict
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
@@ -172,7 +172,10 @@ _http_client: httpx.AsyncClient | None = None
 @asynccontextmanager
 async def _lifespan(app: FastMCP):  # type: ignore[type-arg]
     global _http_client
-    async with httpx.AsyncClient(timeout=30.0, headers={"User-Agent": HTTP_USER_AGENT}) as client:
+    async with httpx.AsyncClient(
+        timeout=30.0,
+        headers={"User-Agent": HTTP_USER_AGENT},
+    ) as client:
         _http_client = client
         yield
     _http_client = None
@@ -235,7 +238,7 @@ _dimension_cache = TTLCache(maxsize=256, ttl=60 * 60 * 24)  # 24h
 _codelist_cache = TTLCache(maxsize=256, ttl=60 * 60 * 24)  # 24h
 _hierarchical_codelist_cache = TTLCache(maxsize=32, ttl=60 * 60 * 24)  # 24h
 _hierarchical_codelist_detail_cache = TTLCache(maxsize=32, ttl=60 * 60 * 24)  # 24h
-_hierarchical_catalog_cache = TTLCache(maxsize=8, ttl=60 * 60 * 24)  # 24h
+_hierarchical_catalog_cache = TTLCache(maxsize=64, ttl=60 * 60 * 24)  # 24h
 # An indicator's unit of measure is effectively immutable, so this can be held
 # a long time. Misses are cached too, or an indicator with no data anywhere
 # would be re-probed on every single discovery call.
@@ -332,6 +335,9 @@ class ProvenanceDict(TypedDict):
     key: str
     dimensionOrder: list[str]
     queryURL: str
+    # Present when the reply came through content negotiation: queryURL alone
+    # does not reproduce it without these headers.
+    requestHeaders: NotRequired[dict[str, str]]
     format: str
     labels: str | None
     startPeriod: str | None
@@ -400,16 +406,204 @@ def _env_flag(name: str, default: bool, legacy_names: list[str] | None = None) -
     return raw_value.lower() in {"1", "true", "yes", "on"}
 
 
+# Standard SDMX 2.1 REST content negotiation headers.
+# Fusion Registry requires 3-part version=1.0.0; .Stat Suite NSI WS requires 2-part version=1.0.
+STRUCTURE_JSON_ACCEPT = (
+    "application/vnd.sdmx.structure+json;version=1.0.0, "
+    "application/vnd.sdmx.structure+json;version=1.0;q=0.9"
+)
+
+
+def _data_csv_accept(labels: str | None = None) -> str:
+    """Build an SDMX-CSV Accept header compatible with Fusion Registry and .Stat Suite."""
+    normalized = (labels or "").strip().lower()
+    if normalized in {"id", "name", "both"}:
+        return f"application/vnd.sdmx.data+csv;labels={normalized}, text/csv;q=0.9"
+    return "application/vnd.sdmx.data+csv, text/csv;q=0.9"
+
+
+# How a registry wants CSV data asked for, learned per base URL.
+#
+# Fusion Registry takes ?format=csv&labels=... and keys its response cache on the
+# URL. With the same request moved into the Accept header it serves labels=id and
+# labels=name from one cached body per URL, so the columns a caller gets back
+# depend on which of the two was asked first (measured on sdmx.data.unicef.org,
+# 2 December 2026). .Stat Suite refuses those query parameters outright and needs
+# the Accept header. So the URL form is tried first and the Accept form is used
+# only once a registry has refused or ignored the parameters.
+_FORM_QUERY = "query"
+_FORM_ACCEPT = "accept"
+_data_request_form: dict[str, str] = {}
+_CSV_LABELS = {"id", "name", "both"}
+# The refused parameter must be format or labels itself, as registries word it:
+# "Unknown query parameter 'labels'" (.Stat Suite), "acceptable query values for
+# parameter 'format '" (.Stat Suite), "Unsupported value 'code' for parameter labels"
+# (Fusion). "Invalid date format for parameter startPeriod" is not one.
+_PARAMETER_REFUSED = re.compile(r"\bparameter\s*['\"]?\s*(?:format|labels)\b", re.IGNORECASE)
+# Columns that SDMX-CSV (DATAFLOW in 1.0, STRUCTURE in 2.0) and Fusion's
+# ?format=csv data output carry; a label may follow as "ID: Label".
+_SDMX_CSV_COLUMNS = frozenset({"DATAFLOW", "STRUCTURE", "TIME_PERIOD", "OBS_VALUE"})
+_HTML_ROOT = re.compile(r"<!doctype\s+html|<html[\s>]", re.IGNORECASE)
+
+
+def _is_html_page(text: str) -> bool:
+    """Whether a body is an HTML document: its doctype or <html> root comes first,
+    after an optional XML prolog and comments. Text that merely mentions a tag
+    (inside JSON, say) is not one. A linear scan, not a regex over the comments,
+    so a long run of comments cannot make it slow.
+    """
+    size = len(text)
+
+    def skip_space(i: int) -> int:
+        while i < size and (text[i].isspace() or text[i] == "﻿"):
+            i += 1
+        return i
+
+    i = skip_space(0)
+    if text.startswith("<?xml", i):
+        end = text.find("?>", i)
+        if end < 0:
+            return False
+        i = skip_space(end + 2)
+    while text.startswith("<!--", i):
+        end = text.find("-->", i + 4)
+        if end < 0:
+            return False
+        i = skip_space(end + 3)
+    return bool(_HTML_ROOT.match(text, i))
+
+
+def _body_start(text: str) -> str:
+    return text.lstrip("﻿ \t\r\n")[:1]
+
+
+def _is_sdmx_csv(status: int, text: str) -> bool:
+    """Whether a reply is a 2xx that reads as CSV rather than XML, JSON or an HTML page.
+
+    A 3xx is not: a redirect this server does not follow is returned as it came.
+    Nor is a plain-text message: the header must name a standard SDMX-CSV column.
+    This only decides whether a registry's request form is remembered, so a CSV
+    it does not recognise costs one more URL-form request later, nothing more.
+    """
+    if not 200 <= status < 300 or _body_start(text) in {"", "<", "{", "["}:
+        return False
+    header = text.lstrip("﻿ \t\r\n").split("\n", 1)[0]
+    columns = {cell.strip().strip('"').split(":", 1)[0].strip() for cell in header.split(",")}
+    return bool(columns & _SDMX_CSV_COLUMNS)
+
+
+def _data_csv_request(bare_url: str, labels: str | None, form: str | None) -> tuple[str, dict[str, str]]:
+    """The (url, headers) that ask for `bare_url` as CSV in the given form."""
+    if form == _FORM_ACCEPT:
+        return bare_url, {"Accept": _data_csv_accept(labels)}
+    params = "format=csv" + (f"&labels={quote(labels)}" if labels else "")
+    return f"{bare_url}{'&' if '?' in bare_url else '?'}{params}", {}
+
+
+def _csv_parameters_refused(status: int, text: str) -> bool:
+    """Whether a reply means the registry does not take ?format=csv&labels=...
+
+    A client error that names `format` or `labels` as a parameter is a refusal;
+    the status itself varies by registry (403 on ABS, 422 on UAEStat, 406 for
+    `format`). A throttle, a not-found, a plain 403 or an error about some other
+    parameter is not one. An older NSI web service ignores the parameters instead
+    and answers 200 with its default XML or JSON, which is no more usable; an
+    HTML page (a firewall or sign-in page) is not that and is left alone.
+    """
+    if 400 <= status < 500 and status not in (404, 429):
+        return bool(_PARAMETER_REFUSED.search(text)) and not _is_html_page(text)
+    if 200 <= status < 300:
+        return _body_start(text) in {"<", "{", "["} and not _is_html_page(text)
+    return False
+
+
+async def _fetch_data_csv(bare_url: str, labels: str | None) -> tuple[int, str, str, dict[str, str]]:
+    """GET a data URL as CSV. Returns (status, text, url requested, headers sent).
+
+    `bare_url` carries no format or labels. The url returned is the one that
+    produced the reply, so provenance can cite something that reproduces it.
+    """
+    base = _sdmx_base()
+    # A labels value the Accept builder would drop (anything but id, name or both)
+    # goes in the URL as given, once, whatever form the registry is known for:
+    # through Accept it would silently become another label mode. The
+    # registry's own reply stands, and nothing is learned from it.
+    if (labels or "").strip().lower() not in _CSV_LABELS | {""}:
+        url, headers = _data_csv_request(bare_url, labels, _FORM_QUERY)
+        status, text = await _get_text_with_status(url, headers=None)
+        return status, text, url, headers
+    known = _data_request_form.get(base)
+    url, headers = _data_csv_request(bare_url, labels, known)
+    status, text = await _get_text_with_status(url, headers=headers or None)
+    if known is not None:
+        return status, text, url, headers
+    if not _csv_parameters_refused(status, text):
+        if _is_sdmx_csv(status, text):
+            _data_request_form[base] = _FORM_QUERY
+        return status, text, url, headers
+
+    url, headers = _data_csv_request(bare_url, labels, _FORM_ACCEPT)
+    status, text = await _get_text_with_status(url, headers=headers)
+    # A retry that did not come back as CSV proves nothing either.
+    if _is_sdmx_csv(status, text):
+        logger.info("Registry %s refuses format/labels query parameters; using the Accept header.", base)
+        _data_request_form[base] = _FORM_ACCEPT
+    return status, text, url, headers
+
+
 def _client() -> httpx.AsyncClient:
     if _http_client is not None:
         return _http_client
     # Fallback for use outside of lifespan (e.g. tests). Caller is responsible for closing.
-    return httpx.AsyncClient(timeout=30.0, headers={"User-Agent": HTTP_USER_AGENT})
+    return httpx.AsyncClient(
+        timeout=30.0,
+        headers={"User-Agent": HTTP_USER_AGENT},
+    )
 
 
-async def _get_json(url: str) -> dict[str, Any]:
+_MAX_REDIRECTS = 5
+
+
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+async def _get_same_origin(url: str, *, headers: dict[str, str] | None = None) -> httpx.Response:
+    """GET `url`, following redirects only while they stay on the same scheme, host and port.
+
+    A registry that moved a path on its own host (UNSD answers 302 to /legacy/...)
+    still works. A redirect to any other origin is returned unfollowed, as all
+    redirects were before, so a registry cannot send this server to another host,
+    including an internal address.
+    """
+    client = _client()
+    # Outside the server lifespan _client() makes a new client; close the one made here.
+    owned = client is not _http_client
+    try:
+        response = await client.get(url, headers=headers)
+        start = _origin(response.request.url)
+        for _ in range(_MAX_REDIRECTS):
+            target = response.next_request
+            if not response.is_redirect or target is None:
+                break
+            if _origin(target.url) != start:
+                logger.warning(
+                    "Not following a redirect from %s to another origin: %s", response.request.url, target.url
+                )
+                break
+            response = await client.send(target)
+        return response
+    finally:
+        if owned:
+            await client.aclose()
+
+
+async def _get_json(url: str, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
     logger.debug("GET JSON %s", url)
-    r = await _client().get(url)
+    request_headers = {"Accept": STRUCTURE_JSON_ACCEPT}
+    if headers:
+        request_headers.update(headers)
+    r = await _get_same_origin(url, headers=request_headers)
     r.raise_for_status()
     return r.json()
 
@@ -442,10 +636,14 @@ def _transport_failure_status(exc: Exception) -> int | None:
     return None
 
 
-async def _get_text_with_status(url: str) -> tuple[int, str]:
+async def _get_text_with_status(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, str]:
     logger.debug("GET text %s", url)
     try:
-        r = await _client().get(url)
+        r = await _get_same_origin(url, headers=headers)
     except httpx.HTTPError as exc:
         status = _transport_failure_status(exc)
         if status is None:
@@ -821,20 +1019,20 @@ def _source_scope() -> dict[str, Any]:
 
 
 def _dataflow_url() -> str:
-    # Request SDMX-JSON explicitly for predictable parsing across registries.
-    return f"{_sdmx_base()}/dataflow/all/all/latest/?format=sdmx-json&detail=full&references=none"
+    # Negotiate SDMX-JSON via the Accept header in _get_json for cross-registry compatibility.
+    return f"{_sdmx_base()}/dataflow/all/all/latest?detail=full&references=none"
 
 
 def _structure_url(flow_ref: str) -> str:
     # Fetch the flow and descendant structures (DSD, codelists, concepts) in one request when supported.
     return (
-        f"{_sdmx_base()}/dataflow/{_flow_path_for(flow_ref)}/?"
-        f"format=sdmx-json&detail=full&references={quote(STRUCTURE_REFERENCES)}"
+        f"{_sdmx_base()}/dataflow/{_flow_path_for(flow_ref)}"
+        f"?detail=full&references={quote(STRUCTURE_REFERENCES)}"
     )
 
 
 def _codelist_url(codelist_ref: str) -> str:
-    return f"{_sdmx_base()}/codelist/{_flow_path_for(codelist_ref)}/?format=sdmx-json&detail=full"
+    return f"{_sdmx_base()}/codelist/{_flow_path_for(codelist_ref)}?detail=full"
 
 
 def _hierarchical_codelist_url(agency: str, hierarchical_codelist_id: str, version: str = "latest") -> str:
@@ -2375,6 +2573,9 @@ async def _configured_ref_area_hierarchy() -> tuple[dict[str, set[str]], str]:
         return _hierarchical_codelist_cache[cache_key], hierarchy_ref
     url = _hierarchical_codelist_url(agency, hierarchy_id, version)
     status, text = await _get_text_with_status(url)
+    if status == 404:
+        _hierarchical_codelist_cache[cache_key] = {}
+        return {}, hierarchy_ref
     if status >= 400:
         return {}, hierarchy_ref
     edges = _hierarchical_edges_from_xml(text)
@@ -2389,11 +2590,15 @@ async def _list_hierarchical_codelists_for_agency(agency: str) -> list[dict[str,
         return _hierarchical_catalog_cache[cache_key]
     url = _hierarchical_codelist_url(agency or "all", "all", "latest")
     status, text = await _get_text_with_status(url)
+    if status == 404:
+        # Registries without standalone HierarchicalCodelist artefacts (e.g. .Stat Suite)
+        # return 404 here; negative-cache so discovery does not repeat the 404 per flow.
+        _hierarchical_catalog_cache[cache_key] = []
+        return []
     if status >= 400:
         return []
     parsed = _hierarchical_catalog_from_xml(text)
-    if parsed:
-        _hierarchical_catalog_cache[cache_key] = parsed
+    _hierarchical_catalog_cache[cache_key] = parsed
     return parsed
 
 
@@ -2404,6 +2609,9 @@ async def _get_hierarchical_edges(hierarchy_ref: str) -> dict[str, set[str]]:
         return _hierarchical_codelist_cache[cache_key]
     url = _hierarchical_codelist_url(agency, hierarchy_id, version)
     status, text = await _get_text_with_status(url)
+    if status == 404:
+        _hierarchical_codelist_cache[cache_key] = {}
+        return {}
     if status >= 400:
         return {}
     edges = _hierarchical_edges_from_xml(text)
@@ -3008,10 +3216,16 @@ async def _query_plan(
         params.append(f"endPeriod={quote(endPeriod)}")
     if effective_last_n is not None and not (startPeriod and endPeriod):
         params.append(f"lastNObservations={int(effective_last_n)}")
-    params.append(f"format={quote(effective_format)}")
-    if effective_labels:
-        params.append(f"labels={quote(effective_labels)}")
-    url = f"{_sdmx_base()}/data/{flow_path}/{quote(key, safe='+.')}?{'&'.join(params)}"
+    query_string = f"?{'&'.join(params)}" if params else ""
+    data_url = f"{_sdmx_base()}/data/{flow_path}/{quote(key, safe='+.')}{query_string}"
+    headers: dict[str, str] = {}
+    if effective_format.lower() == "csv":
+        # The form this registry is known to take; an unknown one gets the URL form.
+        url, headers = _data_csv_request(data_url, effective_labels, _data_request_form.get(_sdmx_base()))
+    else:
+        url = f"{data_url}{'&' if params else '?'}format={quote(effective_format)}"
+        if effective_labels:
+            url += f"&labels={quote(effective_labels)}"
     return {
         "flowDetails": flow_details,
         "dimensionOrder": dimension_order,
@@ -3021,7 +3235,9 @@ async def _query_plan(
         "key": key,
         "format": effective_format,
         "labels": effective_labels,
+        "headers": headers,
         "resultShape": resultShape,
+        "dataURL": data_url,
         "queryURL": url,
         "startPeriod": startPeriod,
         "endPeriod": endPeriod,
@@ -3711,9 +3927,13 @@ async def _execute_query_data(
     effective_last_n = plan["lastNObservations"]
     applied_defaults = plan["appliedDefaults"]
 
-    status, text = await _get_text_with_status(url)
-    if status >= 400:
-        return _unresolved_response(
+    # url becomes the one that produced the reply, which differs from the planned
+    # one the first time a registry refuses the query parameters; sent_headers
+    # are the ones that went with it.
+    status, text, url, sent_headers = await _fetch_data_csv(plan["dataURL"], effective_labels)
+    # A 3xx is a redirect this server did not follow (another origin): no data came back.
+    if status >= 300:
+        unresolved = _unresolved_response(
             flow_details=flow_details,
             key=planned_key,
             query_url=url,
@@ -3729,6 +3949,9 @@ async def _execute_query_data(
             status_code=status,
             raw_text=text,
         )
+        if sent_headers:
+            unresolved["provenance"]["requestHeaders"] = dict(sent_headers)
+        return unresolved
     truncated_text, total_rows, was_truncated = _truncate_csv_to_max_rows(text, effective_max_obs)
     payload = _resolved_response(
         flow_details=flow_details,
@@ -3745,6 +3968,8 @@ async def _execute_query_data(
         maxObs=effective_max_obs,
         raw_csv=truncated_text,
     )
+    if sent_headers:
+        payload["provenance"]["requestHeaders"] = dict(sent_headers)
     if requested_format.lower() != "csv":
         payload["notes"]["requestedFormat"] = requested_format
         payload["notes"]["formatOverride"] = "SDMX data queries are forced to CSV for efficiency and simpler downstream parsing."
@@ -3970,14 +4195,19 @@ async def _indicators_held_for_area(flow_ref: str, ref_area: str) -> set[str] | 
     if area is None:
         return None
     key = ".".join(area if dimension == geography_id else "" for dimension in order)
-    url = f"{_sdmx_base()}/data/{_data_path_for(flow_ref)}/{quote(key, safe='.')}?detail=serieskeysonly&format=csv&labels=id"
-    status, text = await _get_text_with_status(url)
+    url = f"{_sdmx_base()}/data/{_data_path_for(flow_ref)}/{quote(key, safe='.')}?detail=serieskeysonly"
+    status, text, _, sent_headers = await _fetch_data_csv(url, "id")
     if status == 404 and _SDMX_NO_DATA.search(text):
         held: set[str] = set()
     elif status >= 400:
         return None
     else:
         rows = _csv_rows(text)
+        if not rows and sent_headers:
+            # .Stat Suite answers detail=serieskeysonly in CSV with the header
+            # alone, even for an area that has series (measured on ABS, 2 December
+            # 2026). That is "could not check", not "holds nothing".
+            return None
         if rows and DIM_INDICATOR not in rows[0]:
             return None
         held = {str(row[DIM_INDICATOR]) for row in rows if row.get(DIM_INDICATOR)}
@@ -4882,33 +5112,70 @@ def _label_column_for(fieldnames: list[str], code_column: str) -> str | None:
     return candidate
 
 
+def _combined_code_column(fieldnames: list[str], code_column: str) -> str | None:
+    """Find a combined SDMX-CSV `labels=both` column such as `UNIT_MEASURE: Unit of measure`."""
+    prefix = f"{code_column}:"
+    for name in fieldnames:
+        if name.startswith(prefix):
+            return name
+    return None
+
+
+def _read_code_and_label(
+    row: dict[str, Any],
+    code_column: str,
+    label_column: str | None,
+    combined_column: str | None,
+) -> tuple[str, str]:
+    """Read `(code, label)` from either paired columns or a combined `CODE: Label` column."""
+    if combined_column:
+        raw = str(row.get(combined_column) or "").strip()
+        if not raw:
+            return "", ""
+        if ":" in raw:
+            code, label = raw.split(":", 1)
+            return code.strip(), label.strip()
+        return raw, ""
+    code = str(row.get(code_column) or "").strip()
+    label = str(row.get(label_column) or "").strip() if label_column else ""
+    return code, label
+
+
 def _parse_unit_rows(text: str) -> dict[str, dict[str, str]]:
     """Read {indicator: {unit, unitCode, unitMultiplier}} out of a CSV probe.
 
     The first row seen for an indicator wins: the unit does not vary by area,
     so one row is enough and the rest of the probe need not be held.
+    Supports both paired code/label columns (Fusion `?format=csv&labels=both`,
+    SDMX-CSV 2.0 `labels=name`) and combined `CODE: Label` columns (standard
+    SDMX-CSV `Accept: application/vnd.sdmx.data+csv;labels=both`).
     """
     reader = csv.DictReader(text.splitlines())
     fieldnames = list(reader.fieldnames or [])
     if not fieldnames:
         return {}
-    unit_label_col = _label_column_for(fieldnames, "UNIT_MEASURE")
-    multiplier_label_col = _label_column_for(fieldnames, "UNIT_MULTIPLIER")
+    indicator_combined_col = _combined_code_column(fieldnames, DIM_INDICATOR)
+    unit_combined_col = _combined_code_column(fieldnames, "UNIT_MEASURE")
+    multiplier_combined_col = _combined_code_column(fieldnames, "UNIT_MULTIPLIER")
+    unit_label_col = None if unit_combined_col else _label_column_for(fieldnames, "UNIT_MEASURE")
+    multiplier_label_col = None if multiplier_combined_col else _label_column_for(fieldnames, "UNIT_MULTIPLIER")
 
     out: dict[str, dict[str, str]] = {}
     for row in reader:
-        indicator = str(row.get(DIM_INDICATOR) or "").strip()
+        indicator, _ = _read_code_and_label(row, DIM_INDICATOR, None, indicator_combined_col)
         if not indicator or indicator in out:
             continue
-        unit_code = str(row.get("UNIT_MEASURE") or "").strip()
-        unit_label = str(row.get(unit_label_col) or "").strip() if unit_label_col else ""
+        unit_code, unit_label = _read_code_and_label(
+            row, "UNIT_MEASURE", unit_label_col, unit_combined_col
+        )
         if not unit_code and not unit_label:
             continue
         entry = {"unit": unit_label or unit_code}
         if unit_code and unit_label:
             entry["unitCode"] = unit_code
-        multiplier_code = str(row.get("UNIT_MULTIPLIER") or "").strip()
-        multiplier_label = str(row.get(multiplier_label_col) or "").strip() if multiplier_label_col else ""
+        multiplier_code, multiplier_label = _read_code_and_label(
+            row, "UNIT_MULTIPLIER", multiplier_label_col, multiplier_combined_col
+        )
         # 10^0 is no scaling at all, so reporting it would invite an agent to
         # apply a multiplier that does not exist. A population written 56.084
         # with multiplier "Thousands" is the case worth carrying.
@@ -4954,9 +5221,9 @@ async def _probe_indicator_units(flow_ref: str, indicators: list[str]) -> dict[s
             segments.append("")
     key = ".".join(segments)
 
-    url = f"{_sdmx_base()}/data/{path}/{key}?lastNObservations=1&format=csv&labels=both"
+    url = f"{_sdmx_base()}/data/{path}/{key}?lastNObservations=1"
     try:
-        status, text = await _get_text_with_status(url)
+        status, text, _, _ = await _fetch_data_csv(url, "both")
     except httpx.HTTPError as exc:
         logger.debug("Unit probe failed for %s: %s", flow_ref, exc)
         return {}

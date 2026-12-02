@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["server", "main"]
+py-modules = ["server", "main", "sdmx_utils"]
 
 [dependency-groups]
 dev = [
