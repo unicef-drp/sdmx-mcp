@@ -172,7 +172,11 @@ _http_client: httpx.AsyncClient | None = None
 @asynccontextmanager
 async def _lifespan(app: FastMCP):  # type: ignore[type-arg]
     global _http_client
-    async with httpx.AsyncClient(timeout=30.0, headers={"User-Agent": HTTP_USER_AGENT}) as client:
+    async with httpx.AsyncClient(
+        timeout=30.0,
+        follow_redirects=True,
+        headers={"User-Agent": HTTP_USER_AGENT},
+    ) as client:
         _http_client = client
         yield
     _http_client = None
@@ -235,7 +239,7 @@ _dimension_cache = TTLCache(maxsize=256, ttl=60 * 60 * 24)  # 24h
 _codelist_cache = TTLCache(maxsize=256, ttl=60 * 60 * 24)  # 24h
 _hierarchical_codelist_cache = TTLCache(maxsize=32, ttl=60 * 60 * 24)  # 24h
 _hierarchical_codelist_detail_cache = TTLCache(maxsize=32, ttl=60 * 60 * 24)  # 24h
-_hierarchical_catalog_cache = TTLCache(maxsize=8, ttl=60 * 60 * 24)  # 24h
+_hierarchical_catalog_cache = TTLCache(maxsize=64, ttl=60 * 60 * 24)  # 24h
 # An indicator's unit of measure is effectively immutable, so this can be held
 # a long time. Misses are cached too, or an indicator with no data anywhere
 # would be re-probed on every single discovery call.
@@ -400,16 +404,39 @@ def _env_flag(name: str, default: bool, legacy_names: list[str] | None = None) -
     return raw_value.lower() in {"1", "true", "yes", "on"}
 
 
+# Standard SDMX 2.1 REST content negotiation headers.
+# Fusion Registry requires 3-part version=1.0.0; .Stat Suite NSI WS requires 2-part version=1.0.
+STRUCTURE_JSON_ACCEPT = (
+    "application/vnd.sdmx.structure+json;version=1.0.0, "
+    "application/vnd.sdmx.structure+json;version=1.0;q=0.9"
+)
+
+
+def _data_csv_accept(labels: str | None = None) -> str:
+    """Build an SDMX-CSV Accept header compatible with Fusion Registry and .Stat Suite."""
+    normalized = (labels or "").strip().lower()
+    if normalized in {"id", "name", "both"}:
+        return f"application/vnd.sdmx.data+csv;labels={normalized}, text/csv;q=0.9"
+    return "application/vnd.sdmx.data+csv, text/csv;q=0.9"
+
+
 def _client() -> httpx.AsyncClient:
     if _http_client is not None:
         return _http_client
     # Fallback for use outside of lifespan (e.g. tests). Caller is responsible for closing.
-    return httpx.AsyncClient(timeout=30.0, headers={"User-Agent": HTTP_USER_AGENT})
+    return httpx.AsyncClient(
+        timeout=30.0,
+        follow_redirects=True,
+        headers={"User-Agent": HTTP_USER_AGENT},
+    )
 
 
-async def _get_json(url: str) -> dict[str, Any]:
+async def _get_json(url: str, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
     logger.debug("GET JSON %s", url)
-    r = await _client().get(url)
+    request_headers = {"Accept": STRUCTURE_JSON_ACCEPT}
+    if headers:
+        request_headers.update(headers)
+    r = await _client().get(url, headers=request_headers)
     r.raise_for_status()
     return r.json()
 
@@ -442,10 +469,14 @@ def _transport_failure_status(exc: Exception) -> int | None:
     return None
 
 
-async def _get_text_with_status(url: str) -> tuple[int, str]:
+async def _get_text_with_status(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, str]:
     logger.debug("GET text %s", url)
     try:
-        r = await _client().get(url)
+        r = await _client().get(url, headers=headers)
     except httpx.HTTPError as exc:
         status = _transport_failure_status(exc)
         if status is None:
@@ -821,20 +852,20 @@ def _source_scope() -> dict[str, Any]:
 
 
 def _dataflow_url() -> str:
-    # Request SDMX-JSON explicitly for predictable parsing across registries.
-    return f"{_sdmx_base()}/dataflow/all/all/latest/?format=sdmx-json&detail=full&references=none"
+    # Negotiate SDMX-JSON via the Accept header in _get_json for cross-registry compatibility.
+    return f"{_sdmx_base()}/dataflow/all/all/latest?detail=full&references=none"
 
 
 def _structure_url(flow_ref: str) -> str:
     # Fetch the flow and descendant structures (DSD, codelists, concepts) in one request when supported.
     return (
-        f"{_sdmx_base()}/dataflow/{_flow_path_for(flow_ref)}/?"
-        f"format=sdmx-json&detail=full&references={quote(STRUCTURE_REFERENCES)}"
+        f"{_sdmx_base()}/dataflow/{_flow_path_for(flow_ref)}"
+        f"?detail=full&references={quote(STRUCTURE_REFERENCES)}"
     )
 
 
 def _codelist_url(codelist_ref: str) -> str:
-    return f"{_sdmx_base()}/codelist/{_flow_path_for(codelist_ref)}/?format=sdmx-json&detail=full"
+    return f"{_sdmx_base()}/codelist/{_flow_path_for(codelist_ref)}?detail=full"
 
 
 def _hierarchical_codelist_url(agency: str, hierarchical_codelist_id: str, version: str = "latest") -> str:
@@ -2375,6 +2406,9 @@ async def _configured_ref_area_hierarchy() -> tuple[dict[str, set[str]], str]:
         return _hierarchical_codelist_cache[cache_key], hierarchy_ref
     url = _hierarchical_codelist_url(agency, hierarchy_id, version)
     status, text = await _get_text_with_status(url)
+    if status == 404:
+        _hierarchical_codelist_cache[cache_key] = {}
+        return {}, hierarchy_ref
     if status >= 400:
         return {}, hierarchy_ref
     edges = _hierarchical_edges_from_xml(text)
@@ -2389,11 +2423,15 @@ async def _list_hierarchical_codelists_for_agency(agency: str) -> list[dict[str,
         return _hierarchical_catalog_cache[cache_key]
     url = _hierarchical_codelist_url(agency or "all", "all", "latest")
     status, text = await _get_text_with_status(url)
+    if status == 404:
+        # Registries without standalone HierarchicalCodelist artefacts (e.g. .Stat Suite)
+        # return 404 here; negative-cache so discovery does not repeat the 404 per flow.
+        _hierarchical_catalog_cache[cache_key] = []
+        return []
     if status >= 400:
         return []
     parsed = _hierarchical_catalog_from_xml(text)
-    if parsed:
-        _hierarchical_catalog_cache[cache_key] = parsed
+    _hierarchical_catalog_cache[cache_key] = parsed
     return parsed
 
 
@@ -2404,6 +2442,9 @@ async def _get_hierarchical_edges(hierarchy_ref: str) -> dict[str, set[str]]:
         return _hierarchical_codelist_cache[cache_key]
     url = _hierarchical_codelist_url(agency, hierarchy_id, version)
     status, text = await _get_text_with_status(url)
+    if status == 404:
+        _hierarchical_codelist_cache[cache_key] = {}
+        return {}
     if status >= 400:
         return {}
     edges = _hierarchical_edges_from_xml(text)
@@ -3008,10 +3049,15 @@ async def _query_plan(
         params.append(f"endPeriod={quote(endPeriod)}")
     if effective_last_n is not None and not (startPeriod and endPeriod):
         params.append(f"lastNObservations={int(effective_last_n)}")
-    params.append(f"format={quote(effective_format)}")
-    if effective_labels:
-        params.append(f"labels={quote(effective_labels)}")
-    url = f"{_sdmx_base()}/data/{flow_path}/{quote(key, safe='+.')}?{'&'.join(params)}"
+    headers: dict[str, str] = {}
+    if effective_format.lower() == "csv":
+        headers["Accept"] = _data_csv_accept(effective_labels)
+    else:
+        params.append(f"format={quote(effective_format)}")
+        if effective_labels:
+            params.append(f"labels={quote(effective_labels)}")
+    query_string = f"?{'&'.join(params)}" if params else ""
+    url = f"{_sdmx_base()}/data/{flow_path}/{quote(key, safe='+.')}{query_string}"
     return {
         "flowDetails": flow_details,
         "dimensionOrder": dimension_order,
@@ -3021,6 +3067,7 @@ async def _query_plan(
         "key": key,
         "format": effective_format,
         "labels": effective_labels,
+        "headers": headers,
         "resultShape": resultShape,
         "queryURL": url,
         "startPeriod": startPeriod,
@@ -3711,7 +3758,8 @@ async def _execute_query_data(
     effective_last_n = plan["lastNObservations"]
     applied_defaults = plan["appliedDefaults"]
 
-    status, text = await _get_text_with_status(url)
+    request_headers = plan.get("headers") or None
+    status, text = await _get_text_with_status(url, headers=request_headers)
     if status >= 400:
         return _unresolved_response(
             flow_details=flow_details,
@@ -3970,8 +4018,8 @@ async def _indicators_held_for_area(flow_ref: str, ref_area: str) -> set[str] | 
     if area is None:
         return None
     key = ".".join(area if dimension == geography_id else "" for dimension in order)
-    url = f"{_sdmx_base()}/data/{_data_path_for(flow_ref)}/{quote(key, safe='.')}?detail=serieskeysonly&format=csv&labels=id"
-    status, text = await _get_text_with_status(url)
+    url = f"{_sdmx_base()}/data/{_data_path_for(flow_ref)}/{quote(key, safe='.')}?detail=serieskeysonly"
+    status, text = await _get_text_with_status(url, headers={"Accept": _data_csv_accept("id")})
     if status == 404 and _SDMX_NO_DATA.search(text):
         held: set[str] = set()
     elif status >= 400:
@@ -4882,33 +4930,70 @@ def _label_column_for(fieldnames: list[str], code_column: str) -> str | None:
     return candidate
 
 
+def _combined_code_column(fieldnames: list[str], code_column: str) -> str | None:
+    """Find a combined SDMX-CSV `labels=both` column such as `UNIT_MEASURE: Unit of measure`."""
+    prefix = f"{code_column}:"
+    for name in fieldnames:
+        if name.startswith(prefix):
+            return name
+    return None
+
+
+def _read_code_and_label(
+    row: dict[str, Any],
+    code_column: str,
+    label_column: str | None,
+    combined_column: str | None,
+) -> tuple[str, str]:
+    """Read `(code, label)` from either paired columns or a combined `CODE: Label` column."""
+    if combined_column:
+        raw = str(row.get(combined_column) or "").strip()
+        if not raw:
+            return "", ""
+        if ":" in raw:
+            code, label = raw.split(":", 1)
+            return code.strip(), label.strip()
+        return raw, ""
+    code = str(row.get(code_column) or "").strip()
+    label = str(row.get(label_column) or "").strip() if label_column else ""
+    return code, label
+
+
 def _parse_unit_rows(text: str) -> dict[str, dict[str, str]]:
     """Read {indicator: {unit, unitCode, unitMultiplier}} out of a CSV probe.
 
     The first row seen for an indicator wins: the unit does not vary by area,
     so one row is enough and the rest of the probe need not be held.
+    Supports both paired code/label columns (Fusion `?format=csv&labels=both`,
+    SDMX-CSV 2.0 `labels=name`) and combined `CODE: Label` columns (standard
+    SDMX-CSV `Accept: application/vnd.sdmx.data+csv;labels=both`).
     """
     reader = csv.DictReader(text.splitlines())
     fieldnames = list(reader.fieldnames or [])
     if not fieldnames:
         return {}
-    unit_label_col = _label_column_for(fieldnames, "UNIT_MEASURE")
-    multiplier_label_col = _label_column_for(fieldnames, "UNIT_MULTIPLIER")
+    indicator_combined_col = _combined_code_column(fieldnames, DIM_INDICATOR)
+    unit_combined_col = _combined_code_column(fieldnames, "UNIT_MEASURE")
+    multiplier_combined_col = _combined_code_column(fieldnames, "UNIT_MULTIPLIER")
+    unit_label_col = None if unit_combined_col else _label_column_for(fieldnames, "UNIT_MEASURE")
+    multiplier_label_col = None if multiplier_combined_col else _label_column_for(fieldnames, "UNIT_MULTIPLIER")
 
     out: dict[str, dict[str, str]] = {}
     for row in reader:
-        indicator = str(row.get(DIM_INDICATOR) or "").strip()
+        indicator, _ = _read_code_and_label(row, DIM_INDICATOR, None, indicator_combined_col)
         if not indicator or indicator in out:
             continue
-        unit_code = str(row.get("UNIT_MEASURE") or "").strip()
-        unit_label = str(row.get(unit_label_col) or "").strip() if unit_label_col else ""
+        unit_code, unit_label = _read_code_and_label(
+            row, "UNIT_MEASURE", unit_label_col, unit_combined_col
+        )
         if not unit_code and not unit_label:
             continue
         entry = {"unit": unit_label or unit_code}
         if unit_code and unit_label:
             entry["unitCode"] = unit_code
-        multiplier_code = str(row.get("UNIT_MULTIPLIER") or "").strip()
-        multiplier_label = str(row.get(multiplier_label_col) or "").strip() if multiplier_label_col else ""
+        multiplier_code, multiplier_label = _read_code_and_label(
+            row, "UNIT_MULTIPLIER", multiplier_label_col, multiplier_combined_col
+        )
         # 10^0 is no scaling at all, so reporting it would invite an agent to
         # apply a multiplier that does not exist. A population written 56.084
         # with multiplier "Thousands" is the case worth carrying.
@@ -4954,9 +5039,9 @@ async def _probe_indicator_units(flow_ref: str, indicators: list[str]) -> dict[s
             segments.append("")
     key = ".".join(segments)
 
-    url = f"{_sdmx_base()}/data/{path}/{key}?lastNObservations=1&format=csv&labels=both"
+    url = f"{_sdmx_base()}/data/{path}/{key}?lastNObservations=1"
     try:
-        status, text = await _get_text_with_status(url)
+        status, text = await _get_text_with_status(url, headers={"Accept": _data_csv_accept("both")})
     except httpx.HTTPError as exc:
         logger.debug("Unit probe failed for %s: %s", flow_ref, exc)
         return {}
