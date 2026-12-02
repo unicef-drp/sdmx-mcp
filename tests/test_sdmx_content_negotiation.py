@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import sdmx_utils
 import server
 
@@ -59,8 +60,10 @@ class TestContentNegotiation(unittest.IsolatedAsyncioTestCase):
         fake_response = MagicMock()
         fake_response.raise_for_status = MagicMock()
         fake_response.json = MagicMock(return_value={"data": {}})
+        fake_response.is_redirect = False
         fake_client = MagicMock()
         fake_client.get = AsyncMock(return_value=fake_response)
+        fake_client.aclose = AsyncMock()
 
         with patch.object(server, "_client", return_value=fake_client):
             result = await server._get_json("https://sdmx.example/rest/dataflow/all/all/latest")
@@ -70,6 +73,75 @@ class TestContentNegotiation(unittest.IsolatedAsyncioTestCase):
         sent_headers = fake_client.get.call_args.kwargs["headers"]
         self.assertIn("application/vnd.sdmx.structure+json;version=1.0.0", sent_headers["Accept"])
         self.assertIn("application/vnd.sdmx.structure+json;version=1.0;q=0.9", sent_headers["Accept"])
+
+    async def _get_through(self, routes: dict[str, httpx.Response]) -> tuple[httpx.Response, list[str]]:
+        """GET https://sdmx.example/rest/a through a mock transport serving `routes`."""
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return routes.get(str(request.url), httpx.Response(404))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(server, "_client", return_value=client):
+                response = await server._get_same_origin("https://sdmx.example/rest/a", headers={"Accept": "x"})
+        return response, seen
+
+    async def test_redirect_on_the_same_host_is_followed(self) -> None:
+        """UNSD answers 302 to /legacy/... on its own host."""
+        response, seen = await self._get_through({
+            "https://sdmx.example/rest/a": httpx.Response(302, headers={"Location": "/legacy/rest/a"}),
+            "https://sdmx.example/legacy/rest/a": httpx.Response(200, text="ok"),
+        })
+        self.assertEqual((response.status_code, response.text), (200, "ok"))
+        self.assertEqual(seen, ["https://sdmx.example/rest/a", "https://sdmx.example/legacy/rest/a"])
+
+    async def test_redirect_to_another_host_is_not_followed(self) -> None:
+        for location in (
+            "http://169.254.169.254/latest/meta-data/",
+            "https://other.example/rest/a",
+            "http://sdmx.example/rest/a",
+            "https://sdmx.example:8443/rest/a",
+        ):
+            response, seen = await self._get_through({
+                "https://sdmx.example/rest/a": httpx.Response(302, headers={"Location": location}),
+            })
+            self.assertEqual(response.status_code, 302, location)
+            self.assertEqual(seen, ["https://sdmx.example/rest/a"], location)
+
+    async def test_a_same_host_hop_cannot_lead_to_another_host(self) -> None:
+        response, seen = await self._get_through({
+            "https://sdmx.example/rest/a": httpx.Response(302, headers={"Location": "/rest/b"}),
+            "https://sdmx.example/rest/b": httpx.Response(302, headers={"Location": "https://other.example/x"}),
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(seen, ["https://sdmx.example/rest/a", "https://sdmx.example/rest/b"])
+
+    async def test_a_client_made_outside_the_lifespan_is_closed(self) -> None:
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text="ok"))
+        made: list[httpx.AsyncClient] = []
+
+        def make_client() -> httpx.AsyncClient:
+            made.append(httpx.AsyncClient(transport=transport))
+            return made[-1]
+
+        with patch.object(server, "_http_client", None), patch.object(server, "_client", side_effect=make_client):
+            response = await server._get_same_origin("https://sdmx.example/rest/a")
+        self.assertEqual(response.text, "ok")
+        self.assertTrue(made[0].is_closed)
+
+    async def test_the_lifespan_client_is_left_open(self) -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as client:
+            with patch.object(server, "_http_client", client):
+                await server._get_same_origin("https://sdmx.example/rest/a")
+            self.assertFalse(client.is_closed)
+
+    async def test_redirect_loops_stop(self) -> None:
+        response, seen = await self._get_through({
+            "https://sdmx.example/rest/a": httpx.Response(302, headers={"Location": "/rest/a"}),
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(len(seen), 1 + server._MAX_REDIRECTS)
 
     async def test_unit_probe_parses_combined_sdmx_csv_columns(self) -> None:
         # `labels=both` asked for through the Accept header: one `CODE: Label` cell per
@@ -187,7 +259,7 @@ class TestDataRequestForm(unittest.IsolatedAsyncioTestCase):
         fetch.assert_awaited_once_with(_BARE, headers=_ACCEPT_NAME)
 
     async def test_refusal_status_differs_by_nsi_version(self) -> None:
-        """ABS (NSI WS v10) refuses with 403, UAEStat (v8.19.7) with 422, same wording."""
+        """ABS refuses with 403, UAEStat with 422, same wording (both checked live, 3 Dec 2026)."""
         for refusal_status in (400, 403, 406, 422):
             server._data_request_form.clear()
             (status, _, used_url, used_headers), fetch = await self._fetch(
@@ -218,6 +290,111 @@ class TestDataRequestForm(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, text), (200, _CSV))
         self.assertEqual(used_headers, _ACCEPT_NAME)
         self.assertEqual(server._data_request_form["https://sdmx.example/rest"], "accept")
+
+    async def test_an_error_about_another_parameter_is_not_a_refusal(self) -> None:
+        for response in (
+            (400, "Invalid value for parameter startPeriod"),
+            (400, "Invalid date format for parameter startPeriod"),
+            (400, "parameter endPeriod: wrong format, labels ignored"),
+            (400, "Query parameter 'key' does not match the data structure"),
+            (403, "Access denied: parameter check failed"),
+        ):
+            server._data_request_form.clear()
+            (status, _, used_url, _), fetch = await self._fetch([response])
+            self.assertEqual(status, response[0], response)
+            self.assertEqual(fetch.await_count, 1, response)
+            self.assertIn("format=csv", used_url)
+            self.assertNotIn("https://sdmx.example/rest", server._data_request_form)
+
+    async def test_an_html_page_is_not_a_refusal(self) -> None:
+        """A firewall or sign-in page in front of a registry, with a 200 or a 403."""
+        for response in (
+            (200, "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>"),
+            (200, "﻿  <html><body>Sign in</body></html>"),
+            (200, "<!-- maintenance --><html><body>Back soon</body></html>"),
+            (200, '<?xml version="1.0"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"></html>'),
+            (403, "<!DOCTYPE html><title>Attention Required! | Cloudflare</title>"),
+            (403, "<!DOCTYPE html><p>Blocked: the parameter 'format' was flagged by the firewall</p>"),
+        ):
+            server._data_request_form.clear()
+            (status, _, _, _), fetch = await self._fetch([response])
+            self.assertEqual(status, response[0], response)
+            self.assertEqual(fetch.await_count, 1, response)
+            self.assertNotIn("https://sdmx.example/rest", server._data_request_form)
+
+    def test_a_long_run_of_comments_is_checked_quickly(self) -> None:
+        import time
+
+        for body, is_html in (("<!--x-->" * 4000 + "not html", False), ("<!--x-->" * 4000 + "<html>", True)):
+            started = time.perf_counter()
+            self.assertEqual(server._is_html_page(body), is_html)
+            self.assertLess(time.perf_counter() - started, 0.05)
+        self.assertTrue(server._is_html_page("<!--a--> <!--b-->\n<!DOCTYPE html><html></html>"))
+        self.assertFalse(server._is_html_page("<!-- never closed <html>"))
+
+    def test_csv_is_recognised_by_a_standard_sdmx_csv_column(self) -> None:
+        for header in (
+            "DATAFLOW,REF_AREA,TIME_PERIOD,OBS_VALUE",
+            "STRUCTURE,STRUCTURE_ID,ACTION,REF_AREA:Geographic area,TIME_PERIOD:Time period",
+            "Geographic area,Indicator,Sex,DATA_SOURCE,TIME_PERIOD,OBS_VALUE",
+            '﻿"STRUCTURE","STRUCTURE_ID","REF_AREA"\r',
+        ):
+            self.assertTrue(server._is_sdmx_csv(200, header + "\n"), header)
+        for body in ("Service unavailable, retry later", "ERROR, try again", "OK"):
+            self.assertFalse(server._is_sdmx_csv(200, body), body)
+
+    async def test_a_plain_text_200_is_not_csv(self) -> None:
+        for body in ("Service unavailable", "Service unavailable, retry later", "OK\n"):
+            server._data_request_form.clear()
+            (status, text, _, _), fetch = await self._fetch([(200, body)])
+            self.assertEqual((status, text), (200, body))
+            self.assertEqual(fetch.await_count, 1)
+            self.assertNotIn("https://sdmx.example/rest", server._data_request_form, body)
+            server._data_request_form.clear()
+            await self._fetch([(403, _STAT_SUITE_REFUSAL), (200, body)])
+            self.assertNotIn("https://sdmx.example/rest", server._data_request_form, body)
+
+    async def test_a_header_only_csv_is_csv(self) -> None:
+        await self._fetch([(200, "REF_AREA,TIME_PERIOD,OBS_VALUE\n")])
+        self.assertEqual(server._data_request_form["https://sdmx.example/rest"], "query")
+
+    async def test_json_or_xml_that_mentions_html_tags_is_a_silent_ignore(self) -> None:
+        """Only a document that starts as HTML is a page; a tag inside JSON or SDMX-ML is not."""
+        for body in (
+            '{"message": "<body>not HTML</body>"}',
+            '<?xml version="1.0"?><message:GenericData><message:Header/><x>&lt;html&gt;</x></message:GenericData>',
+            "<soap:Envelope><soap:Body/></soap:Envelope>",
+        ):
+            server._data_request_form.clear()
+            (status, text, _, used_headers), _ = await self._fetch([(200, body), (200, _CSV)])
+            self.assertEqual((status, text), (200, _CSV), body)
+            self.assertEqual(used_headers, _ACCEPT_NAME, body)
+
+    async def test_json_array_or_bom_prefixed_xml_is_a_silent_ignore(self) -> None:
+        for body in ("[]", '﻿<?xml version="1.0"?><message:GenericData/>'):
+            server._data_request_form.clear()
+            (status, text, _, used_headers), _ = await self._fetch([(200, body), (200, _CSV)])
+            self.assertEqual((status, text), (200, _CSV), body)
+            self.assertEqual(used_headers, _ACCEPT_NAME)
+
+    async def test_an_unfollowed_redirect_is_not_taken_for_csv(self) -> None:
+        (status, text, _, _), fetch = await self._fetch([(302, "Moved")])
+        self.assertEqual((status, text), (302, "Moved"))
+        self.assertEqual(fetch.await_count, 1)
+        self.assertNotIn("https://sdmx.example/rest", server._data_request_form)
+
+    async def test_an_unfollowed_redirect_is_unresolved_in_query_data(self) -> None:
+        out = await self._execute([(302, "Moved")])
+        self.assertNotEqual(out["status"], "resolved")
+        self.assertNotIn("raw_csv", out)
+
+    async def test_a_retry_that_is_not_csv_is_not_remembered(self) -> None:
+        html = "<!DOCTYPE html><html><title>Just a moment...</title></html>"
+        for retry in ((200, html), (200, '<?xml version="1.0"?><x/>'), (200, "")):
+            server._data_request_form.clear()
+            (status, _, _, _), _ = await self._fetch([(403, _STAT_SUITE_REFUSAL), retry])
+            self.assertEqual(status, 200, retry)
+            self.assertNotIn("https://sdmx.example/rest", server._data_request_form, retry)
 
     async def test_a_throttle_or_plain_403_is_not_a_refusal(self) -> None:
         for response in ((403, "Forbidden"), (429, "Too many requests"), (503, "no healthy upstream")):
@@ -251,12 +428,25 @@ class TestDataRequestForm(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, text), (404, "No Results Found"))
         self.assertNotIn("https://sdmx.example/rest", server._data_request_form)
 
-    async def test_a_bad_labels_value_cannot_teach_the_accept_form(self) -> None:
-        """Fusion refuses labels=code; the Accept builder drops it, so that retry would pass."""
+    async def test_a_bad_labels_value_is_not_retried(self) -> None:
+        """Fusion refuses labels=code. The Accept builder would drop it, so a retry would
+        return another label mode and pass; the registry's own refusal is returned instead."""
         refusal = "Unsupported value 'code' for parameter labels"
-        (status, _, _, _), _ = await self._fetch([(400, refusal), (200, _CSV)], labels="code")
-        self.assertEqual(status, 200)
+        (status, text, _, used_headers), fetch = await self._fetch([(400, refusal), (200, _CSV)], labels="code")
+        self.assertEqual((status, text), (400, refusal))
+        self.assertEqual(used_headers, {})
+        self.assertEqual(fetch.await_count, 1)
         self.assertNotIn("https://sdmx.example/rest", server._data_request_form)
+
+    async def test_a_bad_labels_value_goes_in_the_url_even_on_an_accept_registry(self) -> None:
+        server._data_request_form["https://sdmx.example/rest"] = "accept"
+        refusal = "Unsupported value 'code' for parameter labels"
+        (status, text, used_url, used_headers), fetch = await self._fetch([(400, refusal), (200, _CSV)], labels="code")
+        self.assertEqual((status, text), (400, refusal))
+        self.assertEqual(used_url, f"{_BARE}&format=csv&labels=code")
+        self.assertEqual(used_headers, {})
+        fetch.assert_awaited_once_with(f"{_BARE}&format=csv&labels=code", headers=None)
+        self.assertEqual(server._data_request_form["https://sdmx.example/rest"], "accept")
 
     async def _plan(self, labels="name"):
         with (
@@ -295,6 +485,30 @@ class TestDataRequestForm(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["status"], "resolved")
         self.assertEqual(out["raw_csv"], _CSV)
         self.assertEqual(out["provenance"]["queryURL"], _BARE)
+        # The bare URL reproduces the reply only with the header that went with it.
+        self.assertEqual(out["provenance"]["requestHeaders"], _ACCEPT_NAME)
+
+    async def _execute(self, responses):
+        with (
+            patch.object(server, "_resolved_flow_details",
+                         AsyncMock(return_value={"resolvedFlowRef": "FCSA/DF_QGDP_CON/1.8.0"})),
+            patch.object(server, "_dimension_order_for_flow", AsyncMock(return_value=["REF_AREA"])),
+            patch.object(server, "_get_text_with_status", AsyncMock(side_effect=responses)),
+        ):
+            return await server._execute_query_data(
+                flowRef="FCSA,DF_QGDP_CON,1.8.0", key="AE", labels="name", lastNObservations=1
+            )
+
+    async def test_url_form_provenance_has_no_request_headers(self) -> None:
+        out = await self._execute([(200, _CSV)])
+        self.assertEqual(out["provenance"]["queryURL"], f"{_BARE}&format=csv&labels=name")
+        self.assertNotIn("requestHeaders", out["provenance"])
+
+    async def test_failed_accept_request_still_reports_its_headers(self) -> None:
+        out = await self._execute([(403, _STAT_SUITE_REFUSAL), (503, "Unavailable")])
+        self.assertNotEqual(out["status"], "resolved")
+        self.assertEqual(out["provenance"]["queryURL"], _BARE)
+        self.assertEqual(out["provenance"]["requestHeaders"], _ACCEPT_NAME)
 
     async def _held(self, responses):
         structure = {"data": {"dataStructures": []}}

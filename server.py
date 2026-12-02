@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional, TypedDict
+from typing import Any, NotRequired, Optional, TypedDict
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
@@ -174,7 +174,6 @@ async def _lifespan(app: FastMCP):  # type: ignore[type-arg]
     global _http_client
     async with httpx.AsyncClient(
         timeout=30.0,
-        follow_redirects=True,
         headers={"User-Agent": HTTP_USER_AGENT},
     ) as client:
         _http_client = client
@@ -336,6 +335,9 @@ class ProvenanceDict(TypedDict):
     key: str
     dimensionOrder: list[str]
     queryURL: str
+    # Present when the reply came through content negotiation: queryURL alone
+    # does not reproduce it without these headers.
+    requestHeaders: NotRequired[dict[str, str]]
     format: str
     labels: str | None
     startPeriod: str | None
@@ -433,7 +435,61 @@ _FORM_QUERY = "query"
 _FORM_ACCEPT = "accept"
 _data_request_form: dict[str, str] = {}
 _CSV_LABELS = {"id", "name", "both"}
-_PARAMETER_REFUSED = re.compile(r"\bparameter\b", re.IGNORECASE)
+# The refused parameter must be format or labels itself, as registries word it:
+# "Unknown query parameter 'labels'" (.Stat Suite), "acceptable query values for
+# parameter 'format '" (.Stat Suite), "Unsupported value 'code' for parameter labels"
+# (Fusion). "Invalid date format for parameter startPeriod" is not one.
+_PARAMETER_REFUSED = re.compile(r"\bparameter\s*['\"]?\s*(?:format|labels)\b", re.IGNORECASE)
+# Columns that SDMX-CSV (DATAFLOW in 1.0, STRUCTURE in 2.0) and Fusion's
+# ?format=csv data output carry; a label may follow as "ID: Label".
+_SDMX_CSV_COLUMNS = frozenset({"DATAFLOW", "STRUCTURE", "TIME_PERIOD", "OBS_VALUE"})
+_HTML_ROOT = re.compile(r"<!doctype\s+html|<html[\s>]", re.IGNORECASE)
+
+
+def _is_html_page(text: str) -> bool:
+    """Whether a body is an HTML document: its doctype or <html> root comes first,
+    after an optional XML prolog and comments. Text that merely mentions a tag
+    (inside JSON, say) is not one. A linear scan, not a regex over the comments,
+    so a long run of comments cannot make it slow.
+    """
+    size = len(text)
+
+    def skip_space(i: int) -> int:
+        while i < size and (text[i].isspace() or text[i] == "﻿"):
+            i += 1
+        return i
+
+    i = skip_space(0)
+    if text.startswith("<?xml", i):
+        end = text.find("?>", i)
+        if end < 0:
+            return False
+        i = skip_space(end + 2)
+    while text.startswith("<!--", i):
+        end = text.find("-->", i + 4)
+        if end < 0:
+            return False
+        i = skip_space(end + 3)
+    return bool(_HTML_ROOT.match(text, i))
+
+
+def _body_start(text: str) -> str:
+    return text.lstrip("﻿ \t\r\n")[:1]
+
+
+def _is_sdmx_csv(status: int, text: str) -> bool:
+    """Whether a reply is a 2xx that reads as CSV rather than XML, JSON or an HTML page.
+
+    A 3xx is not: a redirect this server does not follow is returned as it came.
+    Nor is a plain-text message: the header must name a standard SDMX-CSV column.
+    This only decides whether a registry's request form is remembered, so a CSV
+    it does not recognise costs one more URL-form request later, nothing more.
+    """
+    if not 200 <= status < 300 or _body_start(text) in {"", "<", "{", "["}:
+        return False
+    header = text.lstrip("﻿ \t\r\n").split("\n", 1)[0]
+    columns = {cell.strip().strip('"').split(":", 1)[0].strip() for cell in header.split(",")}
+    return bool(columns & _SDMX_CSV_COLUMNS)
 
 
 def _data_csv_request(bare_url: str, labels: str | None, form: str | None) -> tuple[str, dict[str, str]]:
@@ -447,15 +503,18 @@ def _data_csv_request(bare_url: str, labels: str | None, form: str | None) -> tu
 def _csv_parameters_refused(status: int, text: str) -> bool:
     """Whether a reply means the registry does not take ?format=csv&labels=...
 
-    A client error that names a parameter is a refusal; the status itself varies
-    by NSI web service version (403 on ABS v10, 422 on UAEStat v8.19.7, 406 for
-    `format`). A throttle, a not-found or a plain 403 is not one. An older NSI
-    web service ignores the parameters instead and answers 200 with its default
-    XML, which is no more usable.
+    A client error that names `format` or `labels` as a parameter is a refusal;
+    the status itself varies by registry (403 on ABS, 422 on UAEStat, 406 for
+    `format`). A throttle, a not-found, a plain 403 or an error about some other
+    parameter is not one. An older NSI web service ignores the parameters instead
+    and answers 200 with its default XML or JSON, which is no more usable; an
+    HTML page (a firewall or sign-in page) is not that and is left alone.
     """
     if 400 <= status < 500 and status not in (404, 429):
-        return bool(_PARAMETER_REFUSED.search(text))
-    return status < 400 and text.lstrip()[:1] in {"<", "{"}
+        return bool(_PARAMETER_REFUSED.search(text)) and not _is_html_page(text)
+    if 200 <= status < 300:
+        return _body_start(text) in {"<", "{", "["} and not _is_html_page(text)
+    return False
 
 
 async def _fetch_data_csv(bare_url: str, labels: str | None) -> tuple[int, str, str, dict[str, str]]:
@@ -465,21 +524,28 @@ async def _fetch_data_csv(bare_url: str, labels: str | None) -> tuple[int, str, 
     produced the reply, so provenance can cite something that reproduces it.
     """
     base = _sdmx_base()
+    # A labels value the Accept builder would drop (anything but id, name or both)
+    # goes in the URL as given, once, whatever form the registry is known for:
+    # through Accept it would silently become another label mode. The
+    # registry's own reply stands, and nothing is learned from it.
+    if (labels or "").strip().lower() not in _CSV_LABELS | {""}:
+        url, headers = _data_csv_request(bare_url, labels, _FORM_QUERY)
+        status, text = await _get_text_with_status(url, headers=None)
+        return status, text, url, headers
     known = _data_request_form.get(base)
     url, headers = _data_csv_request(bare_url, labels, known)
     status, text = await _get_text_with_status(url, headers=headers or None)
     if known is not None:
         return status, text, url, headers
     if not _csv_parameters_refused(status, text):
-        if status < 400:
+        if _is_sdmx_csv(status, text):
             _data_request_form[base] = _FORM_QUERY
         return status, text, url, headers
 
     url, headers = _data_csv_request(bare_url, labels, _FORM_ACCEPT)
     status, text = await _get_text_with_status(url, headers=headers)
-    # A labels value the Accept builder drops would make this retry pass on a
-    # registry that only objected to that value, so it proves nothing.
-    if status < 400 and (labels or "").strip().lower() in _CSV_LABELS | {""}:
+    # A retry that did not come back as CSV proves nothing either.
+    if _is_sdmx_csv(status, text):
         logger.info("Registry %s refuses format/labels query parameters; using the Accept header.", base)
         _data_request_form[base] = _FORM_ACCEPT
     return status, text, url, headers
@@ -491,9 +557,45 @@ def _client() -> httpx.AsyncClient:
     # Fallback for use outside of lifespan (e.g. tests). Caller is responsible for closing.
     return httpx.AsyncClient(
         timeout=30.0,
-        follow_redirects=True,
         headers={"User-Agent": HTTP_USER_AGENT},
     )
+
+
+_MAX_REDIRECTS = 5
+
+
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+async def _get_same_origin(url: str, *, headers: dict[str, str] | None = None) -> httpx.Response:
+    """GET `url`, following redirects only while they stay on the same scheme, host and port.
+
+    A registry that moved a path on its own host (UNSD answers 302 to /legacy/...)
+    still works. A redirect to any other origin is returned unfollowed, as all
+    redirects were before, so a registry cannot send this server to another host,
+    including an internal address.
+    """
+    client = _client()
+    # Outside the server lifespan _client() makes a new client; close the one made here.
+    owned = client is not _http_client
+    try:
+        response = await client.get(url, headers=headers)
+        start = _origin(response.request.url)
+        for _ in range(_MAX_REDIRECTS):
+            target = response.next_request
+            if not response.is_redirect or target is None:
+                break
+            if _origin(target.url) != start:
+                logger.warning(
+                    "Not following a redirect from %s to another origin: %s", response.request.url, target.url
+                )
+                break
+            response = await client.send(target)
+        return response
+    finally:
+        if owned:
+            await client.aclose()
 
 
 async def _get_json(url: str, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
@@ -501,7 +603,7 @@ async def _get_json(url: str, *, headers: dict[str, str] | None = None) -> dict[
     request_headers = {"Accept": STRUCTURE_JSON_ACCEPT}
     if headers:
         request_headers.update(headers)
-    r = await _client().get(url, headers=request_headers)
+    r = await _get_same_origin(url, headers=request_headers)
     r.raise_for_status()
     return r.json()
 
@@ -541,7 +643,7 @@ async def _get_text_with_status(
 ) -> tuple[int, str]:
     logger.debug("GET text %s", url)
     try:
-        r = await _client().get(url, headers=headers)
+        r = await _get_same_origin(url, headers=headers)
     except httpx.HTTPError as exc:
         status = _transport_failure_status(exc)
         if status is None:
@@ -3826,10 +3928,12 @@ async def _execute_query_data(
     applied_defaults = plan["appliedDefaults"]
 
     # url becomes the one that produced the reply, which differs from the planned
-    # one the first time a registry refuses the query parameters.
-    status, text, url, _ = await _fetch_data_csv(plan["dataURL"], effective_labels)
-    if status >= 400:
-        return _unresolved_response(
+    # one the first time a registry refuses the query parameters; sent_headers
+    # are the ones that went with it.
+    status, text, url, sent_headers = await _fetch_data_csv(plan["dataURL"], effective_labels)
+    # A 3xx is a redirect this server did not follow (another origin): no data came back.
+    if status >= 300:
+        unresolved = _unresolved_response(
             flow_details=flow_details,
             key=planned_key,
             query_url=url,
@@ -3845,6 +3949,9 @@ async def _execute_query_data(
             status_code=status,
             raw_text=text,
         )
+        if sent_headers:
+            unresolved["provenance"]["requestHeaders"] = dict(sent_headers)
+        return unresolved
     truncated_text, total_rows, was_truncated = _truncate_csv_to_max_rows(text, effective_max_obs)
     payload = _resolved_response(
         flow_details=flow_details,
@@ -3861,6 +3968,8 @@ async def _execute_query_data(
         maxObs=effective_max_obs,
         raw_csv=truncated_text,
     )
+    if sent_headers:
+        payload["provenance"]["requestHeaders"] = dict(sent_headers)
     if requested_format.lower() != "csv":
         payload["notes"]["requestedFormat"] = requested_format
         payload["notes"]["formatOverride"] = "SDMX data queries are forced to CSV for efficiency and simpler downstream parsing."
