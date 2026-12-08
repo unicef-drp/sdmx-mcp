@@ -220,6 +220,11 @@ class TestDataRequestForm(unittest.IsolatedAsyncioTestCase):
         self._base_patch = patch.object(server, "BASE", "https://sdmx.example/rest")
         self._base_patch.start()
         self.addCleanup(self._base_patch.stop)
+        # These tests use a .Stat Suite flow (FCSA). A deployment that sets
+        # SDMX_AGENCY_ALLOWLIST turns scope enforcement on and would refuse it.
+        self._scope_patch = patch.object(server, "ENFORCE_SCOPE", False)
+        self._scope_patch.start()
+        self.addCleanup(self._scope_patch.stop)
 
     async def _fetch(self, responses, labels="name", url=_BARE):
         fetch = AsyncMock(side_effect=responses)
