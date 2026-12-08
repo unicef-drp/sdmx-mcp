@@ -182,6 +182,23 @@ class QueryDimensionPolicyTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(source["appliedDefaults"], {"SEX": "_T"})
+        # The URL form needs no headers, so none are reported.
+        self.assertNotIn("requestHeaders", source)
+
+    def test_compact_source_carries_accept_headers_when_used(self) -> None:
+        headers = {"Accept": "application/vnd.sdmx.data+csv;labels=id, text/csv;q=0.9"}
+        source = server._compact_source(
+            {
+                "provenance": {
+                    "resolvedFlowRef": "ABS/CPI/2.0.0",
+                    "key": "1.10001.10.50.Q",
+                    "queryURL": "https://example.org/data/ABS,CPI,2.0.0/1.10001.10.50.Q",
+                    "requestHeaders": headers,
+                }
+            }
+        )
+
+        self.assertEqual(source["requestHeaders"], headers)
 
     def test_auto_apply_total_policy_defaults_to_disabled(self) -> None:
         policy = server._policy_config_from_dict(

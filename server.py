@@ -4271,7 +4271,9 @@ def _compact_source(result: dict[str, Any]) -> dict[str, Any]:
         "appliedDefaults": provenance.get("appliedDefaults") or {},
         **{
             field_name: provenance[field_name]
-            for field_name in ("retrievedAt", "serverVersion", "licence")
+            # requestHeaders is set when the reply came through the Accept header
+            # (a .Stat Suite registry): queryURL alone does not reproduce it.
+            for field_name in ("requestHeaders", "retrievedAt", "serverVersion", "licence")
             if provenance.get(field_name)
         },
     }
