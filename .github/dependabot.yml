@@ -26,14 +26,12 @@ updates:
       # Skip pre-release Python base-image tags (rc, alpha, beta).
       - dependency-name: "python"
         versions: ["*rc*", "*alpha*", "*beta*"]
-      # Patch releases only. A new Python minor version is an upgrade to make
-      # deliberately, once every compiled dependency ships wheels for it.
-      - dependency-name: "python"
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      # The update-types rule above did not stop PR #149 (3.14.8 -> 3.15.1), so
-      # also pin the range. Remove this when moving to 3.15 deliberately.
-      - dependency-name: "python"
-        versions: [">=3.15"]
+      # Python minor versions (3.15 -> 3.16) are a deliberate upgrade: check every
+      # compiled runtime dependency ships wheels for the new version first.
+      # Config ignores do not hold the docker "python" tag here: neither an
+      # update-types rule (#149) nor versions: [">=3.15"] (#154) stopped a minor
+      # bump. To hold one back, comment "@dependabot ignore this minor version"
+      # on its PR.
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -73,8 +71,6 @@ updates:
     ignore:
       - dependency-name: "python"
         versions: ["*rc*", "*alpha*", "*beta*"]
-      - dependency-name: "python"
-        versions: [">=3.15"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
